@@ -13,7 +13,7 @@ import pytest
 import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, MLAAttentionSpec
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker, pull_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
@@ -47,6 +47,7 @@ from .helpers import (
 def make_thread(**overrides: object) -> MooncakePullRecvingThread:
     thread = MooncakePullRecvingThread.__new__(MooncakePullRecvingThread)
     thread.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
+    thread.kv_cache_config = KVCacheConfig(num_blocks=32, kv_cache_tensors=[], kv_cache_groups=[])
     thread.pull_transfer_mode = "batch"
     thread.tp_rank = 0
     thread.tp_size = 1
@@ -1053,8 +1054,9 @@ def test_transfer_bucket_separates_same_spec_layers_with_different_tp_owners() -
         request_id: str,
         remote_tp_rank_groups: list[list[int]],
         *args: object,
+        **kwargs: object,
     ) -> list[tuple[int, list[int], list[int]]]:
-        del request_id, args
+        del request_id, args, kwargs
         return [(remote_tp_rank_groups[0][0], [10], [20])]
 
     thread._compute_group_block_ids = MagicMock(side_effect=compute_block_ids)  # type: ignore[method-assign]

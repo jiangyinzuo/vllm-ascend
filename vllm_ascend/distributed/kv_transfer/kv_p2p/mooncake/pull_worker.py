@@ -759,10 +759,19 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         # (remote_pcp_rank, remote_tp_rank) -> requests with at least one
         # transfer entry in the bucket.
         request_ids_by_remote_rank: dict[tuple[int, int], set[str]] = {}
+        imports_host_prefix = remote_dcp_size > 1 and bool(self.kv_cache_config.host_group_ids)
         for selection_index, (request_id, request_metadata) in enumerate(
             requests.items(), start=selection_index_offset
         ):
             request_block_ids_by_spec = transfer_block_ids_by_spec.setdefault(request_id, {})
+            dcp_end_token = None
+            if imports_host_prefix:
+                # Core can restore the last admitted page before replaying the final token.
+                dcp_end_token = request_metadata.num_computed_tokens + request_metadata.num_external_tokens
+                if dcp_end_token > min(
+                    request_metadata.local_num_prompt_tokens, request_metadata.remote_num_prompt_tokens
+                ):
+                    raise ValueError(f"Mooncake DCP prefill does not cover the admitted prefix for {request_id!r}.")
             for local_layer_index, remote_layer_index in layer_pairs:
                 spec_index = self.spec_indices[local_layer_index]
                 spec = self.kv_cache_specs[spec_index]
@@ -822,6 +831,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                         remote_metadata.cp_kv_cache_interleave_size,
                         local_dcp_size,
                         remote_metadata.indexer_replication_sizes[remote_layer_index],
+                        dcp_end_token=dcp_end_token,
                     )
                     request_block_ids_by_spec[cache_key] = transfer_block_ids
 
@@ -871,6 +881,8 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         remote_interleave_size: int,
         local_dcp_size: int | None = None,
         remote_indexer_replication_size: int = 1,
+        *,
+        dcp_end_token: int | None = None,
     ) -> list[tuple[int, list[int], list[int]]]:
         """Pair remote TP ranks with local and remote kernel block IDs."""
         if local_dcp_size is None:
@@ -953,7 +965,9 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                             f"interleave={interleave}, page_size={page_size}"
                         )
 
-                end_token = min(local_num_prompt_tokens - 1, remote_num_prompt_tokens)
+                end_token = dcp_end_token
+                if end_token is None:
+                    end_token = min(local_num_prompt_tokens - 1, remote_num_prompt_tokens)
                 if end_token <= num_computed_tokens:
                     return []
                 start_token = num_computed_tokens // kernel_block_size * kernel_block_size

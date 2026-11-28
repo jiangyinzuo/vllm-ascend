@@ -281,20 +281,15 @@ def test_shared_page_rejects_noncontiguous_blocks() -> None:
         raw_cache.as_strided((4, 16), (64, 2)),
         raw_cache.as_strided((4, 48), (64, 1), 16),
     )
-    worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
-    worker.num_blocks = 4
-
-    assert worker._get_shared_page_metadata(caches) is None
+    assert MooncakeBaseConnectorWorker._get_shared_page_metadata(caches, 4) is None
 
 
 def test_shared_page_handles_mixed_dtype_views() -> None:
     raw_cache = torch.empty(4 * 64, dtype=torch.uint8)
     k_cache = raw_cache.as_strided((4, 48), (64, 1))
     scale_cache = raw_cache.view(torch.float32).as_strided((4, 4), (16, 1), 12)
-    worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
-    worker.num_blocks = 4
-
-    assert worker._get_shared_page_metadata((k_cache, scale_cache)) == (raw_cache.data_ptr(), 64, (48,), 1)
+    metadata = MooncakeBaseConnectorWorker._get_shared_page_metadata((k_cache, scale_cache), 4)
+    assert metadata == (raw_cache.data_ptr(), 64, (48,), 1)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -378,10 +373,7 @@ def test_shared_storage_is_not_enough_to_identify_a_packed_page() -> None:
     raw_cache = torch.empty(4 * 64, dtype=torch.float16)
     k_cache = torch.as_strided(raw_cache, size=(4, 32), stride=(32, 1), storage_offset=0)
     v_cache = torch.as_strided(raw_cache, size=(4, 32), stride=(32, 1), storage_offset=128)
-    worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
-    worker.num_blocks = 4
-
-    assert worker._get_shared_page_metadata((k_cache, v_cache)) is None
+    assert MooncakeBaseConnectorWorker._get_shared_page_metadata((k_cache, v_cache), 4) is None
 
 
 @pytest.mark.parametrize("replication_size", [1, 2])

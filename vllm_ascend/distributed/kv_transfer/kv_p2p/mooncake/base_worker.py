@@ -425,9 +425,10 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 self.layer_name_to_group_index[layer_name] = group_index
                 self.layer_name_to_spec_index[layer_name] = spec_index
 
+    @staticmethod
     def _get_shared_page_metadata(
-        self,
         caches: tuple[torch.Tensor, ...],
+        num_logical_blocks: int,
     ) -> tuple[int, int, tuple[int, ...], int] | None:
         """Describe views packed into one physical page allocation.
 
@@ -447,7 +448,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
 
         num_tensor_blocks = next(iter(tensor_num_blocks))
         page_stride = next(iter(page_strides))
-        if num_tensor_blocks <= 0 or page_stride <= 0 or num_tensor_blocks % self.num_blocks:
+        if num_tensor_blocks <= 0 or page_stride <= 0 or num_tensor_blocks % num_logical_blocks:
             return None
 
         page_base_addr = min(cache.data_ptr() for cache in caches)
@@ -484,7 +485,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             page_base_addr,
             page_stride,
             tuple(selected_cache.shape[1:]),
-            num_tensor_blocks // self.num_blocks,
+            num_tensor_blocks // num_logical_blocks,
         )
 
     @staticmethod
@@ -604,6 +605,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         configured_layer_names: set[str] = set()
 
         for tensor_config in self.kv_cache_config.kv_cache_tensors:
+            num_logical_blocks = self.kv_cache_config.num_blocks_of(tensor_config)
             for layer_name in get_kv_cache_tensor_layers(tensor_config):
                 if layer_name in configured_layer_names:
                     raise ValueError(f"Layer {layer_name!r} is referenced by more than one configured KV cache tensor.")
@@ -631,7 +633,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 spec = self.kv_cache_specs[spec_index]
                 caches = as_kv_cache_tensors(cache_or_caches)
                 shared_page_metadata = (
-                    self._get_shared_page_metadata(caches)
+                    self._get_shared_page_metadata(caches, num_logical_blocks)
                     if isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
                     else None
                 )
@@ -658,13 +660,18 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 else:
                     for cache in caches:
                         tensor_num_blocks = cache.shape[0]
+                        if tensor_num_blocks % num_logical_blocks and self.kv_cache_config.hisparse_host_num_blocks:
+                            raise ValueError(
+                                f"KV cache layer {layer_name!r} has {tensor_num_blocks} physical blocks "
+                                f"for {num_logical_blocks} logical blocks."
+                            )
                         element_size = cache.element_size()
                         block_shape = self._get_transfer_block_shape(spec, cache)
                         base_addrs.append(cache.data_ptr())
                         block_strides.append(cache.stride(0) * element_size)
                         block_lens.append(math.prod(block_shape) * element_size)
                         block_shapes.append(block_shape)
-                        block_size_scales.append(tensor_num_blocks // self.num_blocks)
+                        block_size_scales.append(tensor_num_blocks // num_logical_blocks)
 
                 layer_names.append(layer_name)
                 layer_block_size = spec.block_size

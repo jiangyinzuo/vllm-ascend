@@ -14,7 +14,10 @@ from vllm.config import VllmConfig
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePullConnector
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeTransferMetadata
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
+    MooncakeTransferMetadata,
+    MooncakeTransferMetadataGroups,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import (
     MooncakePullRecvingThread,
     _MemFabricPullWorker,
@@ -26,6 +29,16 @@ from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 
 class _HiSparsePullThread(MooncakePullRecvingThread):
+    def _build_remote_transfer_layout(self, remote_metadata: MooncakeTransferMetadataGroups):
+        if self.pcp_size != 1:
+            raise ValueError("HiSparse Pull requires D PCP=1")
+        if remote_metadata.dcp_size != 1:
+            if remote_metadata.tp_size != self.tp_size:
+                raise ValueError("HiSparse Pull with Prefill DCP requires equal P/D TP")
+            if remote_metadata.pcp_size != 1 or remote_metadata.dcp_size != remote_metadata.tp_size:
+                raise ValueError("HiSparse Pull with Prefill DCP requires P PCP=1 and P DCP=TP")
+        return super()._build_remote_transfer_layout(remote_metadata)
+
     def _append_spec_transfer_addresses(
         self,
         spec_index,
@@ -40,35 +53,30 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         dst_list,
         length_list,
     ) -> Callable[[], None] | None:
-        if self.pcp_size != 1 or remote_dcp_size != 1:
-            raise ValueError("HiSparse Pull requires D PCP=1 and P DCP=1")
-        host_layers = {
-            pair: entries
-            for pair, entries in transfer_entries_by_layer.items()
-            if self.kv_cache_config.kv_cache_groups[self.group_indices[pair[0]]].host_resident
-        }
-        ordinary = {pair: entries for pair, entries in transfer_entries_by_layer.items() if pair not in host_layers}
-        if ordinary:
-            super()._append_spec_transfer_addresses(
+        if not transfer_entries_by_layer:
+            return None
+        # A spec index belongs to one cache group, so all these layers share a destination tier.
+        local_layer, _ = next(iter(transfer_entries_by_layer))
+        group = self.kv_cache_config.kv_cache_groups[self.group_indices[local_layer]]
+        if not group.host_resident:
+            return super()._append_spec_transfer_addresses(
                 spec_index,
                 remote_pcp_rank,
                 remote_tp_rank,
                 remote_pcp_size,
                 remote_tp_size,
                 remote_dcp_size,
-                ordinary,
+                transfer_entries_by_layer,
                 remote_metadata,
                 src_list,
                 dst_list,
                 length_list,
             )
-        if not host_layers:
-            return None
 
         pages_to_reorder: dict[int, tuple[int, int, int]] = {}
         spec = self.kv_cache_specs[spec_index]
         peer = remote_metadata.metadata_by_pcp_rank[remote_pcp_rank].metadata_by_tp_rank[remote_tp_rank]
-        for (local_index, remote_index), entries in host_layers.items():
+        for (local_index, remote_index), entries in transfer_entries_by_layer.items():
             self._append_host_layer_reads(
                 spec,
                 local_index,
@@ -186,14 +194,13 @@ class _HiSparsePDWorker(_MemFabricPullWorker):
     receiving_thread_cls = _HiSparsePullThread
 
     def _register_transfer_buffers(self, ptrs: list[int], lengths: list[int]) -> None:
-        # URMA is communication-based: both P sources and D Host/Indexer destinations need MRs.
+        # MemFabric registers the Host Source owner range and the Indexer device ranges.
         regions: dict[int, int] = {}
         for ptr, length in zip(ptrs, lengths, strict=True):
             for base, size in getattr(self, "_host_pool_regions", {}).items():
                 if base <= ptr < base + size:
                     if ptr + length > base + size:
                         raise ValueError("HiSparse transfer region exceeds its Host pool")
-                    # Register the owner once instead of overlapping per-layer Source views.
                     ptr, length = base, size
                     break
             regions[ptr] = max(regions.get(ptr, 0), length)
@@ -222,14 +229,6 @@ class _HiSparsePDWorker(_MemFabricPullWorker):
             layers = [name for name in get_kv_cache_tensor_layers(tensor) if name not in excluded_layers]
             if not layers:
                 continue
-            logical_blocks = config.num_blocks_of(tensor)
-            for name in layers:
-                for cache in as_kv_cache_tensors(caches.get(name)):
-                    if cache.shape[0] % logical_blocks:
-                        raise ValueError(
-                            f"KV cache layer {name!r} has {cache.shape[0]} physical blocks "
-                            f"for {logical_blocks} logical blocks."
-                        )
             tensors.append(replace(tensor, layers=layers))
 
         self.kv_cache_config = replace(config, kv_cache_tensors=tensors)
@@ -284,7 +283,7 @@ def validate_hisparse_pd_config(transfer, kv_cache_config: KVCacheConfig) -> Non
     if transfer.is_kv_consumer:
         if kv_cache_config.hisparse_host_num_blocks is None:
             raise ValueError("Mooncake memfabric consumer requires HiSparse Host Source")
-        transferable = [group for group in kv_cache_config.kv_cache_groups if group.enable_kv_transfer]
+        transferable = kv_cache_config.transfer_groups
         if len(transferable) != 2 or not transferable[0].host_resident or transferable[1].role != "hisparse_indexer":
             raise ValueError("Mooncake memfabric requires Host Source and NPU Indexer transfer groups")
     elif kv_cache_config.hisparse_host_num_blocks is not None:

@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 import ctypes
+from dataclasses import replace
 from types import SimpleNamespace as NS
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, KVCacheTensor
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, KVCacheTensor, MLAAttentionSpec
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
     _HiSparsePDWorker,
@@ -15,7 +16,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import pull_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullConnectorWorker
 
-from .helpers import make_full_spec
+from .helpers import make_full_spec, make_metadata_groups, make_pp_metadata
 
 
 @pytest.mark.parametrize("shared,rank,expected", [(True, 0, [0, 1]), (True, 1, [1]), (False, 1, [0, 1])])
@@ -192,18 +193,47 @@ def test_pull_uses_selected_prefill_pcp_rank():
     assert sizes == [4, 2]
 
 
-def test_pull_rejects_different_component_sizes():
+def test_pull_rejects_incompatible_component_sizes():
     thread, remote = pull_layout()
     remote.block_lens = [[4, 4]]
     with pytest.raises(ValueError, match="component sizes"):
         thread._append_spec_transfer_addresses(0, 0, 0, 1, 2, 1, {(0, 0): [("r", [1], [1])]}, remote, [], [], [])
 
 
-def test_pull_rejects_decode_pcp():
-    thread, remote = pull_layout()
-    thread.pcp_size = 2
-    with pytest.raises(ValueError, match="D PCP=1"):
-        thread._append_spec_transfer_addresses(0, 0, 0, 1, 2, 1, {}, remote, [], [], [])
+@pytest.mark.parametrize(("p_tp", "p_dcp"), [(2, 1), (4, 4)])
+def test_pull_builds_supported_mla_topologies(p_tp, p_dcp):
+    thread = _HiSparsePullThread.__new__(_HiSparsePullThread)
+    thread.tp_size, thread.tp_rank = 4, 0
+    thread.pcp_size, thread.pcp_rank = 1, 0
+    thread.dcp_size = 1
+    thread.layer_names = ["source"]
+    thread.spec_indices = [0]
+    thread.kv_cache_specs = [MLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)]
+    pp_metadata = make_pp_metadata(layer_names=thread.layer_names, tp_base_addrs={i: [[5000]] for i in range(p_tp)})
+    remote = replace(make_metadata_groups(tp_size=p_tp, pp_metadata=pp_metadata), dcp_size=p_dcp)
+
+    rank_groups, layer_pairs = thread._build_remote_transfer_layout(remote)
+
+    assert layer_pairs == {0: [(0, 0)]}
+    assert rank_groups == {0: {(0, 0): [list(range(p_tp))]}}
+
+
+@pytest.mark.parametrize(
+    ("p_tp", "p_pcp", "p_dcp", "d_pcp", "expected_error"),
+    [
+        (2, 1, 2, 1, "equal P/D TP"),
+        (4, 1, 1, 2, "D PCP=1"),
+        (4, 1, 2, 1, "P DCP=TP"),
+        (4, 2, 4, 1, "P PCP=1"),
+    ],
+)
+def test_pull_rejects_unsupported_topology_during_handshake(p_tp, p_pcp, p_dcp, d_pcp, expected_error):
+    thread = _HiSparsePullThread.__new__(_HiSparsePullThread)
+    thread.tp_size = 4
+    thread.pcp_size = d_pcp
+    remote = replace(make_metadata_groups(tp_size=p_tp, pcp_size=p_pcp), dcp_size=p_dcp)
+    with pytest.raises(ValueError, match=expected_error):
+        thread._build_remote_transfer_layout(remote)
 
 
 def test_pull_registers_producer_sources_and_consumer_destinations():
@@ -219,19 +249,24 @@ def test_pull_registers_producer_sources_and_consumer_destinations():
 
 
 def test_memfabric_layout_validation_distinguishes_p_and_d():
-    cache = NS(hisparse_host_num_blocks=None)
+    cache = KVCacheConfig(num_blocks=8, kv_cache_tensors=[], kv_cache_groups=[])
     validate_hisparse_pd_config(NS(is_kv_consumer=False), cache)
     with pytest.raises(ValueError, match="requires HiSparse Host Source"):
         validate_hisparse_pd_config(NS(is_kv_consumer=True), cache)
-    cache.hisparse_host_num_blocks = 32
-    cache.kv_cache_groups = [
-        NS(enable_kv_transfer=True, host_resident=True, role="hisparse_source"),
-        NS(enable_kv_transfer=True, host_resident=False, role="hisparse_indexer"),
-    ]
+    spec = make_full_spec()
+    cache = replace(
+        cache,
+        hisparse_host_num_blocks=32,
+        kv_cache_groups=[
+            KVCacheGroupSpec(["source"], spec, host_resident=True, role="hisparse_source"),
+            KVCacheGroupSpec(["indexer"], spec, role="hisparse_indexer"),
+            KVCacheGroupSpec(["resident"], spec, enable_kv_transfer=False),
+        ],
+    )
     validate_hisparse_pd_config(NS(is_kv_consumer=True), cache)
     with pytest.raises(ValueError, match="ordinary Prefill KV"):
         validate_hisparse_pd_config(NS(is_kv_consumer=False), cache)
-    cache.kv_cache_groups.pop()
+    cache = replace(cache, kv_cache_groups=cache.kv_cache_groups[:1])
     with pytest.raises(ValueError, match="transfer groups"):
         validate_hisparse_pd_config(NS(is_kv_consumer=True), cache)
 

@@ -38,7 +38,7 @@ across requests.
 | --- | --- |
 | Hardware and software | A2/A3 with the arch22 custom operators, or 950PR&950DT Products with a SIMT-capable CANN 9.2 toolchain. |
 | Cache formats | A2/A3: INT8 C8. 950PR&950DT Products: BF16 or native E4M3FN C8. C4 and TurboQuant are outside the current support scope. |
-| Parallelism and transport | Supports PCP (prefill and decode request sharding). DCP and external P/D transport are outside the current support scope. |
+| Parallelism and transport | Supports PCP for prefill and decode request sharding. HiSparse instances require DCP=1. Experimental MemFabric P/D Pull on Ascend 950 and A3 supports unequal P/D TP when Prefill uses DCP=1. Prefill `DCP=TP` requires equal P/D TP, PCP=1 on both endpoints, and DCP=1 on Decode. |
 | Host storage | Use private Host pools per tensor-parallel rank and Core eager Host mirroring. |
 | TopK | The existing SFA requirement of divisibility by 128 applies. |
 | Feature mutual exclusion | HiSparse and `additional_config.sparse_kv_offload_config.enabled` cannot be enabled together. |

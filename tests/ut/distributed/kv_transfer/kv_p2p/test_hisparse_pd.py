@@ -23,6 +23,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
     _HiSparsePushWorker,
     _MemFabricPushWorker,
     _MLAComponent,
+    _PushDcpStripe,
     _QSAHiSparsePullThread,
     validate_hisparse_pd_config,
 )
@@ -36,6 +37,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import (
     MooncakePushConnectorWorker,
 )
 
+from .mooncake import test_push_sending
 from .mooncake.helpers import (
     make_attention_spec,
     make_circular_spec,
@@ -46,8 +48,12 @@ from .mooncake.helpers import (
     make_pp_metadata,
     make_sfa_indexer_spec,
     make_transfer_metadata,
+    vllm_dcp_ranks_by_worker,
 )
 from .mooncake.test_pull_worker import _flatten_chunks, make_req_meta, make_thread
+from .mooncake.test_push_dcp import metadata as push_metadata
+
+push_worker = test_push_sending.worker
 
 QSA_CONFIG = NS(
     model_config=NS(hf_config=NS(model_type="qwen4_exp"), use_mla=False),
@@ -89,13 +95,159 @@ def test_layerwise_push_prefill_pipeline_to_tp8(monkeypatch, stage_layers):
     pp = NS(hisparse_host_layers=("layer0", "layer1"), layer_names=("layer0", "layer1"))
     remote = NS(tp_size=8, pcp_size=1, pp_size=1, dcp_size=1, metadata_by_pp_rank={0: pp})
     monkeypatch.setattr(MooncakePushConnectorWorker, "_get_remote_metadata", lambda self, params: remote)
+    worker.dcp_size = 2
     assert worker._get_remote_metadata({}) is remote
+    worker.dcp_size = 1
     worker._layer_indices = {"unknown": 0}
     with pytest.raises(ValueError, match="transfer layers differ"):
         worker._get_remote_metadata({})
-    remote.dcp_size = 2
-    with pytest.raises(ValueError, match="DCP=1"):
-        worker._get_remote_metadata({})
+    for field in ("dcp_size", "pcp_size", "pp_size"):
+        setattr(remote, field, 2)
+        with pytest.raises(ValueError, match="on Decode"):
+            worker._get_remote_metadata({})
+        setattr(remote, field, 1)
+
+
+@pytest.mark.parametrize(
+    "pcp,tp,dcp,replication,split,chunks",
+    [
+        (2, 2, 2, 1, False, (22,)),  # TP replicas of the same DCP group
+        (2, 2, 4, 1, True, (22,)),  # One group across PCP and TP
+        (4, 1, 4, 4, False, (19, 22)),  # Replicated Indexer and empty final stripes
+        (2, 2, 2, 2, True, (19, 22)),
+    ],
+)
+def test_push_offloaded_dcp_to_hisparse(push_worker, monkeypatch, pcp, tp, dcp, replication, split, chunks):
+    """Push a restored prefix and new KV to one Host Source and both D Indexers."""
+    main, indexer = "model.layers.1.attn", "model.layers.1.indexer"
+    p_blocks = (3, 1, 2)
+    host_blocks = (5, 2, 1, 6, 3, 4)
+    index_blocks = (2, 1, 4, 3, 6, 5)
+    # Synthetic addresses in separate P/D byte arrays. D rank 1 shares rank 0's Host Source.
+    destination = np.full(384, 255, dtype=np.uint8)
+    pp = make_pp_metadata(
+        layer_names=[main, indexer],
+        layer_block_sizes=[4, 4],
+        block_lens=[[8], [8]],
+        block_strides=[[8], [8]],
+        tp_base_addrs={0: [[0], [128]], 1: [[], [256]]},
+        tp_layer_indices={0: [0, 1], 1: [1]},
+    )
+    pp = replace(pp, hisparse_host_layers=(main,), group_indices=[0, 1])
+    remote = make_metadata_groups(engine_id="d", tp_size=2, pp_metadata=pp)
+    monkeypatch.setattr(MooncakePushConnectorWorker, "_get_remote_metadata", lambda self, params: remote)
+    main_spec = MLAAttentionSpec(block_size=4, num_kv_heads=1, head_size=2, dtype=torch.uint8)
+    index_spec = replace(make_sfa_indexer_spec(4, replication), head_size=1, dtype=torch.uint8, scale_dim=1)
+    source = np.full(512, 255, dtype=np.uint8)
+    writes = []
+
+    def copy(session, src, dst, lengths):
+        for start, target, size in zip(src, dst, lengths, strict=True):
+            destination[target : target + size] = source[start : start + size]
+            writes.append(size)
+        return 0
+
+    for rank, dcp_rank in enumerate(vllm_dcp_ranks_by_worker(tp, pcp, dcp)):
+        sender = _MemFabricPushWorker(push_worker.vllm_config, "p", None)
+        sender.tp_size, sender.pcp_size, sender.dcp_size = tp, pcp, dcp
+        sender.tp_rank, sender.pcp_rank = divmod(rank, pcp)
+        sender.dcp_rank = dcp_rank
+        sender.delay_free = False
+        sender._shared_layer_indices = {main: 1, indexer: 1}
+        sender.kv_cache_specs = [main_spec, index_spec]
+        sender.kv_cache_config = NS(kv_cache_groups=[make_group(main_spec)])
+        sender.layer_name_to_spec_index = {main: 0, indexer: 1}
+        sizes = [[4, 4] if split else [8], [4, 4]]
+        sender.transfer_metadata = replace(
+            make_transfer_metadata(
+                layer_names=[main, indexer],
+                layer_block_sizes=[4, 4 * replication],
+                block_size_scales=[[1] * len(sizes[0]), [replication, replication]],
+                block_shapes=[[(4, size // 4) for size in layer] for layer in sizes],
+                base_addrs=[[0, 128] if split else [0], [256, 384]],
+                block_lens=sizes,
+                block_strides=sizes,
+            ),
+            cp_kv_cache_interleave_size=4,
+            indexer_replication_sizes=[0, replication],
+        )
+        sender.engine.batch_transfer_sync_write.side_effect = copy
+        sender._send_done = MagicMock(return_value=True)
+        sender.register_kv_caches({})
+        try:
+            computed = 16
+            for end in chunks:
+                meta = push_metadata(computed, end, prompt=22, prefix=1)
+                meta.push_send_requests["p-request"] = replace(
+                    meta.push_send_requests["p-request"],
+                    local_block_ids=(p_blocks,),
+                    remote_block_ids=(host_blocks, index_blocks),
+                    remote_num_external_tokens=20,  # D replays token 21.
+                    num_external_tokens=16 if computed == 16 else 0,
+                )
+                sender.start_load_kv(meta)
+                # The shared slot becomes valid only after the layer is restored and computed.
+                for token in range(end):
+                    page, row = divmod(token, 4)
+                    block = p_blocks[page // dcp]
+                    if page % dcp == dcp_rank:
+                        offset = block * 4 + row
+                        if split:
+                            source[offset], source[128 + offset] = token, token + 32
+                        else:
+                            source[2 * offset : 2 * offset + 2] = (token, token + 32)
+                    if replication > 1 or page % dcp == dcp_rank:
+                        offset = (block * replication + page % replication) * 4 + row
+                        source[256 + offset], source[384 + offset] = token + 64, token + 96
+                sender.save_kv_layer(main)
+                sender.wait_for_layer_reuse(1)
+                source.fill(255)
+                sender.wait_for_save()
+                computed = end
+            test_push_sending.wait_for_completions(sender)
+            assert sender._send_done.call_count == 2
+            assert all(call.args[1] is None for call in sender._send_done.call_args_list)
+        finally:
+            sender.shutdown()
+
+    expected = np.full_like(destination, 255)
+    for token in range(1, 21):
+        page, row = divmod(token, 4)
+        host = host_blocks[page] * 8 + row * 2
+        expected[host : host + 2] = (token, token + 32)
+        for base in (128, 256):
+            key = base + index_blocks[page] * 8 + row
+            expected[key], expected[key + 4] = token + 64, token + 96
+    np.testing.assert_array_equal(destination, expected)
+    assert sum(writes) == np.count_nonzero(expected != 255)
+
+
+@pytest.mark.parametrize(
+    "dcp_size,dcp_rank,interleave,start_token,end_token,expected",
+    [
+        (1, 0, 1, 1, 21, (1, 1)),  # Unsharded default: owns both global boundary pages
+        (1, 2, 0, 1, 21, (1, 1)),  # Replicated layer on non-zero DCP rank still owns both boundaries
+        (2, 0, 4, 1, 21, (1, 4)),  # Owns global first page [1, 4), interior last page full
+        (2, 1, 4, 1, 21, (0, 1)),  # Interior first page full, owns global last page [0, 1)
+        (4, 1, 4, 1, 21, (0, 1)),  # Global block 5 -> rank 1 owns global last page [0, 1)
+        (4, 2, 4, 1, 21, (0, 4)),  # Owns neither global boundary page (only block 2)
+        (4, 0, 4, 1, 3, (1, 3)),  # Single global page owned by rank 0
+        (2, 0, 8, 1, 21, (1, 1)),  # Multi-block stripe: rank 0 owns both block 0 and block 5
+        (2, 1, 8, 1, 21, (0, 4)),  # Multi-block stripe: rank 1 owns only interior blocks 2, 3
+        (2, 0, 4, 0, 16, (0, 4)),  # Block-aligned boundaries
+    ],
+)
+def test_push_dcp_stripe_page_row_bounds(
+    dcp_size: int,
+    dcp_rank: int,
+    interleave: int,
+    start_token: int,
+    end_token: int,
+    expected: tuple[int, int],
+) -> None:
+    stripe = _PushDcpStripe(dcp_size=dcp_size, dcp_rank=dcp_rank, interleave_tokens=interleave)
+    req = _push_request((0,), (0,), start_token, end_token)
+    assert stripe.page_row_bounds(req, kernel_block_size=4) == expected
 
 
 def make_consumer_worker(config, context, *, qsa=False, rank=0, tp_size=1):
@@ -238,10 +390,16 @@ def test_hisparse_token_major_attention_bytes(heads, mode):
         worker.kv_cache_config = NS(kv_cache_groups=[make_group(spec)])
         worker.tp_size = worker.pcp_size = worker.dcp_size = 1
         worker.tp_rank = worker.pcp_rank = worker.dcp_rank = 0
-        assert worker._compute_transfer_partition(
-            "attention", make_metadata_groups(pp_metadata=dest_meta), (0, 0, 0)
-        ) == (0, 0, heads)
-        batch = NS(layer_name="attention", partition=(0, 0, heads), requests=[_push_request((2, 0), (1, 3), 0, 8)])
+        remote = make_metadata_groups(pp_metadata=dest_meta)
+        assert worker._compute_transfer_partition("attention", remote, (0, 0, 0)) == (0, 0, heads)
+        batch = LayerTransferBatch(
+            layer_name="attention",
+            remote_rank=(0, 0, 0),
+            remote_metadata=remote,
+            requests=(_push_request((2, 0), (1, 3), 0, 8),),
+            event=None,
+            partition=(0, 0, heads),
+        )
         src, dst, lengths = worker._build_attention_transfer_arrays(
             batch, 0, 0, dest_meta, NS(kv_caches_base_addr=[[plane.data_ptr() for plane in target]]), spec
         )
@@ -907,7 +1065,7 @@ def _push_request(p_ids, d_ids, start, end):
 def _push_addresses(layer, spec, requests, src, dst, sizes_p, sizes_d, strides_p, strides_d, *, scales=None, nhd=False):
     worker = _MemFabricPushWorker.__new__(_MemFabricPushWorker)
     worker.tp_size = worker.pcp_size = worker.dcp_size = 1
-    worker.tp_rank = worker.pcp_rank = 0
+    worker.tp_rank = worker.pcp_rank = worker.dcp_rank = 0
     worker.kvpp_layer_owners = {}
     worker._layer_indices = {layer: 0}
     worker.layer_name_to_spec_index = {layer: 0}
@@ -918,6 +1076,7 @@ def _push_addresses(layer, spec, requests, src, dst, sizes_p, sizes_d, strides_p
         layer_names=[layer],
         nhd_layers=(layer,) if nhd else (),
         group_indices=[0],
+        cp_kv_cache_interleave_size=spec.block_size,
         kv_caches_base_addr=[[ctypes.addressof(buf) for buf in src]],
         block_lens=[sizes_p],
         block_shapes=[[(spec.block_size, size // spec.block_size) for size in sizes_p]],
@@ -1217,6 +1376,7 @@ def test_push_keeps_adjacent_requests_separate(push_layer):
         [_MLAComponent(_BlockRegion(base, 8), bytes_per_token=2, host_row_offset_bytes=0)],
         2,
         _BlockRegion(base_addr=base + 32, block_stride_bytes=8),
+        _PushDcpStripe(),
     )
     assert all(
         isinstance(value, int)
